@@ -31,7 +31,7 @@ import pennylane as qp
 import pytest
 
 from dfthc import costs
-from dfthc.compile import compiled_resources
+from dfthc.compile import compiled_resources, estimated_resources
 from dfthc.data.factors import load_factors
 from dfthc.ops.walk import DFTHCWalk
 from dfthc.params import FEMOCO54, MID_NAPHTHALENE
@@ -44,14 +44,14 @@ PROGRAMS = {"walk": False, "controlled_walk": True}
 PREFIX = "RESULT "
 
 
-def compile_program(c, program, control_value=1):
+def compile_program(c, program, control_value=1, count=compiled_resources):
     def qfunc():
         qp.PhaseGradientStatePrep(c.layout.phase_grad)
         walk = DFTHCWalk(*c.compilable, **c.groups())
         if PROGRAMS[program]:
             qp.ctrl(walk, control=c.control, control_values=[control_value])
 
-    return compiled_resources(qfunc, c.num_wires)
+    return count(qfunc, c.num_wires)
 
 
 def assert_counts(resources, p, controlled):
@@ -73,6 +73,19 @@ def test_counts_at_the_test_presets(name, program):
     """T = A = 158 / 160 and 239 / 241, M = 48 and 62."""
     c = walk_sim.case(name)
     assert_counts(compile_program(c, program), c.params, PROGRAMS[program])
+
+
+@pytest.mark.compiled
+@pytest.mark.parametrize("program", PROGRAMS)
+def test_estimate_equals_the_compiled_counts(program):
+    """qp.estimate (estimated_resources) projects the uncompiled program onto the gate set with
+    the same pins: every gate count equals the compiled one at H2_STO3G_TEST."""
+    c = walk_sim.case("sto3g")
+    estimated = compile_program(c, program, count=estimated_resources)
+    compiled = compile_program(c, program)
+    assert estimated.level == "estimate"
+    assert (estimated.counts, estimated.num_wires) == (compiled.counts, compiled.num_wires)
+    assert_counts(estimated, c.params, PROGRAMS[program])
 
 
 @pytest.mark.compiled

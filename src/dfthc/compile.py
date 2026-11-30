@@ -101,12 +101,13 @@ class CompiledResources:
     num_wires: int
     """Wire count reported by qp.analyze."""
     level: str = "user"
-    """The ``qp.analyze`` level the counts were taken at."""
+    """The ``qp.analyze`` level the counts were taken at, or ``"estimate"`` for a
+    :func:`estimated_resources` record (``qp.estimate``, nothing compiled)."""
 
     @property
     def physical_measurements(self) -> int:
         """M + A: every explicit measurement and every measured AND uncompute."""
-        if self.level != "user":
+        if self.level not in ("user", "estimate"):
             raise ValueError(
                 f"physical_measurements needs a level='user' record, got level={self.level!r}"
             )
@@ -137,16 +138,7 @@ def compiled_resources(
     """
     pins = {**FIXED_DECOMPS, **PENNYLANE_PINS} if fixed_decomps is None else fixed_decomps
     dev = qp.device(device, wires=num_wires)
-
-    # A function without parameters is vacuously fully annotated, so qjit would compile it to a
-    # binary at decoration, and qp.analyze would then compile it again (L-27): switch that off.
-    @qp.qjit(capture=True, enable_aot_compilation=False)
-    @qp.decompose(gate_set=GATE_SET, fixed_decomps=dict(pins) or None)
-    @qp.qnode(dev)
-    def circuit():
-        qfunc()
-        return qp.probs(wires=[0])
-
+    circuit = _qjit_circuit(qfunc, dev, pins)
     resources = qp.analyze(circuit, level=level)().resources
     if resources.is_symbolic:
         raise AssertionError(f"qp.analyze returned symbolic counts: {resources.counts}")
@@ -172,6 +164,59 @@ def compiled_resources(
         counts=counts,
         num_wires=int(resources.num_wires),
         level=level,
+    )
+
+
+def _qjit_circuit(qfunc: Callable[[], None], dev, pins: dict[str, Callable]):
+    """The spec 7.2 stack around ``qfunc``: ``qjit(capture=True)``, ``decompose`` to
+    :data:`GATE_SET` with ``pins``, and a QNode on ``dev`` returning ``probs`` of wire 0."""
+
+    # A function without parameters is vacuously fully annotated, so qjit would compile it to a
+    # binary at decoration, and qp.analyze would then compile it again (L-27): switch that off.
+    @qp.qjit(capture=True, enable_aot_compilation=False)
+    @qp.decompose(gate_set=GATE_SET, fixed_decomps=dict(pins) or None)
+    @qp.qnode(dev)
+    def circuit():
+        qfunc()
+        return qp.probs(wires=[0])
+
+    return circuit
+
+
+def estimated_resources(
+    qfunc: Callable[[], None],
+    num_wires: int,
+    *,
+    device: str = "null.qubit",
+    fixed_decomps: dict[str, Callable] | None = None,
+) -> CompiledResources:
+    """Estimate ``qfunc``'s counts with ``qp.estimate`` instead of ``qp.analyze``.
+
+    The program is the one :func:`compiled_resources` compiles (same stack, same pins).
+    ``qp.estimate`` takes the program at ``level="top"``, before the ``decompose`` pass, and
+    projects its operators onto :data:`GATE_SET` through the decomposition rules' registered
+    resources instead of counting the decomposed program. It still runs Catalyst's front end
+    (capture, and tracing every reachable rule), which is most of a compile's cost, so it is
+    not markedly cheaper here (``docs/estimate.json``). The record has ``level="estimate"``;
+    its T, M and A are read as at ``level="user"``.
+    Raises ``AssertionError`` if the counts are symbolic or a name outside the gate set remains.
+    """
+    pins = {**FIXED_DECOMPS, **PENNYLANE_PINS} if fixed_decomps is None else fixed_decomps
+    circuit = _qjit_circuit(qfunc, qp.device(device, wires=num_wires), pins)
+    resources = qp.estimate(circuit, target=GATE_SET)().resources
+    if resources.is_symbolic:
+        raise AssertionError(f"qp.estimate returned symbolic counts: {resources.counts}")
+    counts = {str(name): int(value) for name, value in resources.counts.items()}
+    outside = sorted(set(counts) - ANALYZE_NAMES)
+    if outside:
+        raise AssertionError(f"operations outside the gate set remain: {outside}")
+    return CompiledResources(
+        toffoli=counts.get("Toffoli", 0) + counts.get("TemporaryAND", 0),
+        measurements=counts.get("MidCircuitMeasure", 0),
+        measured_and_uncomputes=counts.get("Adjoint(TemporaryAND)", 0),
+        counts=counts,
+        num_wires=int(resources.num_wires),
+        level="estimate",
     )
 
 
